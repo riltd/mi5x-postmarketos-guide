@@ -1,0 +1,21 @@
+#!/bin/sh
+# /usr/local/bin/batt-ctl
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /etc/batt-charge.conf
+D=/sys/class/power_supply/qcom-smbchg-usb
+B=/sys/class/power_supply/qcom-battery
+[ -r "$D/input_current_limit" ] || exit 0
+cap=$(cat $B/capacity 2>/dev/null)
+st=$(cat $B/status 2>/dev/null)
+[ -z "$cap" ] && exit 0
+if [ "$cap" -ge "$HIGH" ]; then
+  if [ "$st" = "Charging" ]; then
+    echo 0 > $D/input_current_limit 2>/dev/null
+    logger -t batt-ctl "cap=$cap >= $HIGH, charging suspended"
+  fi
+elif [ "$cap" -le "$LOW" ]; then
+  if [ "$st" != "Charging" ]; then
+    echo $ORIG_MA > $D/input_current_limit 2>/dev/null
+    logger -t batt-ctl "cap=$cap <= $LOW, charging resumed"
+  fi
+fi

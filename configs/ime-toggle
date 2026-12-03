@@ -1,0 +1,10 @@
+#!/bin/sh
+# 桌面图标「中英切换」
+export XDG_RUNTIME_DIR=/run/user/10000
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus
+cur=$(/usr/bin/fcitx5-remote -n 2>/dev/null)
+if [ "$cur" = "pinyin" ]; then
+  /usr/bin/fcitx5-remote -s keyboard-us
+else
+  /usr/bin/fcitx5-remote -s pinyin
+fi

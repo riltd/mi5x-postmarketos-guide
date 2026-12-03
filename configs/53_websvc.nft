@@ -1,0 +1,7 @@
+# /etc/nftables.d/53_websvc.nft
+table inet filter {
+	chain input {
+		tcp dport 80 accept
+		tcp dport 5000 accept
+	}
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+# /usr/local/bin/net-watch
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if ! ip route show | grep -q "^default"; then
+  nmcli con up "YOUR_SSID" >/dev/null 2>&1
+fi
+if ! pgrep -f "^/usr/bin/wvkbd-mobintl" >/dev/null 2>&1; then
+  su -s /bin/sh user -c "export XDG_RUNTIME_DIR=/run/user/10000; export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus; systemctl --user start wvkbd" >/dev/null 2>&1
+fi

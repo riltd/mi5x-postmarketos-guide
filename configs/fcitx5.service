@@ -1,0 +1,18 @@
+# ~/.config/systemd/user/fcitx5.service
+[Unit]
+Description=fcitx5 input method
+
+[Service]
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=DISPLAY=:0
+Environment=XDG_RUNTIME_DIR=/run/user/10000
+Environment=GTK_IM_MODULE=fcitx
+Environment=QT_IM_MODULE=fcitx
+Environment=XMODIFIERS=@im=fcitx
+ExecStartPre=/bin/sh -c "sed -i 's/^DefaultIM=.*/DefaultIM=pinyin/' /home/user/.config/fcitx5/profile"
+ExecStart=/usr/bin/fcitx5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

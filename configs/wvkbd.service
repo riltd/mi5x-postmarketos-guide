@@ -1,0 +1,13 @@
+# ~/.config/systemd/user/wvkbd.service
+[Unit]
+Description=wvkbd on-screen keyboard
+
+[Service]
+Environment=XDG_RUNTIME_DIR=/run/user/10000
+Environment=WAYLAND_DISPLAY=wayland-0
+ExecStart=/usr/bin/wvkbd-mobintl -L 300
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=default.target
