@@ -1,0 +1,56 @@
+--- server.mjs.bak-before-label
++++ server.mjs
+@@ -120,6 +120,31 @@
+ // ---------------------------------------------------------------------------
+ // Daemon bridge
+ // ---------------------------------------------------------------------------
++// 新建工作空间后自动补一个显示名（display name）。
++// daemon 的 workspaces:list 永远返回 label:""，显示名单独存在
++// <config>/workspace-display-names.json，且只有前端“重命名”对话框才会写它，
++// 所以界面列表里所有空间都是无名的。这里在 generate 成功后主动写一次。
++function deriveWorkspaceLabel(pathLike) {
++  const base = String(pathLike || '').split('/').filter(Boolean).pop() || '';
++  const m = base.match(/^(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})$/);
++  if (m) return `会话 ${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
++  return base;
++}
++
++function autoLabelWorkspace(bridge, result) {
++  try {
++    const target = result && typeof result === 'object' ? result.path : null;
++    if (!target || typeof target !== 'string') return;
++    const label = deriveWorkspaceLabel(target);
++    if (!label) return;
++    bridge.request('wb:invoke', ['wb:workspaces:setDisplayName', {}, { workspaceId: target, displayName: label, path: target }])
++      .then(() => log('auto display name:', label, '<-', target))
++      .catch((err) => log('auto display name failed:', label, err.message));
++  } catch (err) {
++    log('auto display name error:', err.message);
++  }
++}
++
+ class DaemonBridge {
+   constructor() {
+     this.child = null;
+@@ -209,7 +234,8 @@
+       this.queue.push({ frame, client, originalId, channel, kind });
+       return;
+     }
+-    this.pending.set(id, { client, originalId, channel, kind });
++    const chan = channel === 'wb:invoke' && Array.isArray(args) && typeof args[0] === 'string' ? args[0] : channel;
++    this.pending.set(id, { client, originalId, channel, kind, chan });
+     if (!this.send(frame)) {
+       this.pending.delete(id);
+       client.sendError(originalId, 'daemon is not running');
+@@ -273,7 +299,10 @@
+       if (!pending) return;
+       this.pending.delete(frame.id);
+       if (pending.kind === 'host') {
+-        if (type === 'rpc-response') pending.client.sendHostResult(pending.originalId, true, frame.result);
++        if (type === 'rpc-response') {
++          pending.client.sendHostResult(pending.originalId, true, frame.result);
++          if (pending.chan === 'wb:workspaces:generate') autoLabelWorkspace(this, frame.result);
++        }
+         else {
+           log('host ERROR', String(pending.channel ?? ''), JSON.stringify(frame.error ?? {}).slice(0, 400));
+           pending.client.sendHostResult(pending.originalId, false, frame.error);

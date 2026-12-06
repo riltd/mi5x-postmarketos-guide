@@ -20,6 +20,7 @@
 | WiFi | `wifi.powersave=2`（关闭省电）、`autoconnect-retries=0`（无限重连）、MAC 固定 |
 | 电池 | 无硬件阈值接口，改用 `input_current_limit=0` 停充，脚本 2 分钟巡检 |
 | 服务 | nginx 主页 + dufs 文件服务 + 自建状态 JSON + 管理 API |
+| 附加应用 | WorkBuddy（NAS 版）+ DSH：跑在一套**自建 glibc 运行时**里，工作空间显示名自动补全（见第 13 章） |
 
 ---
 
@@ -527,6 +528,54 @@ nft add rule inet filter input tcp dport 80 accept
 | 20 | `apk add cockpit` 报 no such package | Alpine 3.23 已移除 | 用 dufs + nginx + 自建 API |
 | 21 | 装 netdata 后内存吃紧 | netdata 常驻约 90MB，且采样占 CPU | 不装或装完即卸（本项目最终卸载） |
 
+### 第三方桌面应用（musl vs glibc，详见第 13 章）
+
+| # | 现象 | 根因 | 解法 |
+|---|---|---|---|
+| 26 | 应用能启动，一真正执行命令就 SIGSEGV，core 栈顶是 `koffi.node` → `dlopen` | 应用内嵌的 `koffi` / `node-pty` / `ripgrep.node` 都是 **glibc** 二进制，pmOS 是 **musl** | 单独造一套 glibc 运行时 + glibc 版 node，**只改解释器** |
+| 27 | `patchelf --set-rpath` 改完 node 直接 Segmentation fault | 这个 120MB 二进制不兼容 rpath 改写（试两轮都崩） | 只 `--set-interpreter`，库路径交给 `LD_LIBRARY_PATH` |
+| 28 | `apk add gcompat` 之后 koffi 仍然崩 | gcompat 的兼容层覆盖不到 FFI 的 `dlopen` | 别在兼容层上耗，直接上真 glibc |
+| 29 | 新建空间弹"删除失败，请重试"，但其实什么都没删 | 上一次失败留下的**空壳目录**占了名字，daemon 返回 `CONFLICT: Workspace already exists`，前端把这个错误错译成删除失败 | `wb-ws clean`（移走空目录 + 删 `workspaces` 表记录） |
+| 30 | 空间列表所有条目都没有名字 | `workspaces:list` 里 `label` 写死为 `""`；真实显示名存在独立 json，且只有前端"重命名"对话框会写它 | 调 `wb:workspaces:setDisplayName`，或在 adapter 加自动补名钩子 |
+| 31 | 直接调 `wb:workspaces:setDisplayName` 报 `reading 'workspaceId'` | `wb:` 前缀方法只能经 `wb:invoke` 转发，参数位置不同 | 用 `wb:invoke` 包一层：`[方法名, ctx, 参数]` |
+| 32 | 日志反复刷 `worktreeTask:listLocalBranches ... spawn git ENOENT`，分支切换 / worktree / 提交类功能静默失效 | pmOS 默认不带 git，应用 `spawn('git')` 直接失败 | `apk add git`（2.52.1，约 20MB）。服务跑在 systemd 的精简 PATH 下，装进 `/usr/bin` 即可，无需改服务配置 |
+| 33 | 侧边栏「空间」恒为 0，但本地明明有 14 个空间且都有名字 | 「空间」只归集**带本地 `cwd`** 的任务；从账号同步下来的云端会话是 `transport='cloud'`、`cwd=''`，按设计不入任何空间分组 | 不是 bug，无需改数据。新建任务时选择本地工作空间并发一条，该空间即出现在「空间」下 |
+
+### 包管理 / 系统升级（apk 3 与 Sxmo 残留）
+
+| # | 现象 | 根因 | 解法 |
+|---|---|---|---|
+| 34 | `apk fix` / `apk upgrade` 永远报 `trying to overwrite usr/share/applications/mimeapps.list owned by sxmo-utils`，phosh 桌面包因此升不上去 | 当初试 Sxmo 装的 `sxmo-utils` 仍持有该文件归属，phosh 要装同名文件必撞 | 见下方"解除文件归属冲突"：从 apk 数据库里抹掉 sxmo-utils 对该文件的登记，再让 phosh 重装接管 |
+| 35 | 只想修一个冲突，`apk fix` 却连 openssh-server、`postmarketos-ui-phosh` 一起重装，还跑了 boot-deploy 重新生成 boot | `fix` 会重装所有校验不一致的包；phosh 的 post-install 会触发 boot-deploy | 属正常现象。boot-deploy 只按同一内核重写引导，不影响启动，也不改 `extlinux.conf` 的缩进 |
+
+**解除文件归属冲突（踩坑 #34 的具体操作）**
+
+`--force-overwrite` 在 apk-tools 3.0.11 上对**跨包**冲突无效（它只处理"磁盘上有同名文件"这一种情况），所以只能改登记。改动面很小，且完全可回滚：
+
+```bash
+# 1) 备份两样东西：文件本身 + apk 已装数据库
+cp -a /usr/share/applications/mimeapps.list /root/mimeapps.list.bak-sxmo
+cp -a /lib/apk/db/installed /root/apk-installed.bak-$(date +%s)
+
+# 2) 在 sxmo-utils 包段里找到这三行（F:/R:/Z: 一组），删掉
+grep -n "mimeapps" -B1 -A1 /lib/apk/db/installed
+#   F:usr/share/applications
+#   R:mimeapps.list
+#   Z:Q1PfvNPozKsVJ0pLHwVhT2lEv5XhQ=
+# 注意：/usr/share/sxmo/xdg/mimeapps.list 是另一个文件，不要动
+
+# 3) 删掉后 apk 会认为该文件无主，此时让 phosh 重装接管
+apk info -W /usr/share/applications/mimeapps.list   # → Could not find owner package
+apk fix postmarketos-ui-phosh
+apk info -W /usr/share/applications/mimeapps.list   # → owned by postmarketos-ui-phosh-25-r2
+
+# 4) 收尾校验
+apk fix                          # 应零错误
+apk upgrade --simulate | grep -i error   # 应无输出
+```
+
+**副作用（要知道）**：文件内容随之换成 phosh 版，默认打开方式从 sxmo 那套（nsxiv / mpv-music / zathura / sxmo-phone-menu）变成 phosh 的（Loupe / firefox-esr / Calls / Chatty）。这是 phosh 桌面本该有的配置，顺带修好了 `x-scheme-handler/tel` 指向已不存在的 `sxmo-phone-menu.desktop` 的断链。sxmo 的包本身一个没卸，它将来升级时这个文件可能再撞一次，按同样四步处理即可。
+
 ---
 
 ## 11. 故障速查
@@ -568,7 +617,180 @@ nft list chain inet filter input
 
 ---
 
-## 13. 附录：配置文件
+## 13. 附加篇：WorkBuddy / DSH 跑在 musl 设备上（glibc 运行时 + 工作空间显示名）
+
+> 这一段不在"刷机"主线里，属于把手机当**长期在线小服务器**之后的复用：在上面跑 WorkBuddy（NAS 版）和 DSH 这类桌面级 Node 应用。两个坑都很典型——**glibc 二进制跑在 musl 上**、以及**中间件把错误翻译错了**。
+
+### 13.1 症状：能启动，一干活就 SIGSEGV
+
+现象很迷惑：`systemctl start` 正常、页面能打开、改配置也不崩；但只要让它真正执行一次命令，整个进程就没了。`journalctl` 里是 SIGSEGV，core 的栈顶固定停在：
+
+```
+koffi.node → do_init_fini → dlopen
+```
+
+根因：这套应用是**按 glibc 编译**的，而 postmarketOS 是 **musl**。至少三处原生模块是 glibc 二进制：
+
+| 模块 | 路径 | 报错形态 |
+|---|---|---|
+| `koffi`（FFI） | `runtime/node_modules/koffi` | `dlopen` 时直接段错误 |
+| `node-pty` | `@lydell/node-pty-linux-arm64/prebuilds/linux-arm64/pty.node` | 依赖 `libc.so.6` |
+| `ripgrep` | `cli/vendor/ripgrep/arm64-linux/ripgrep.node` | `Error relocating … gnu_get_libc_version: symbol not found` |
+
+所以"重启三次都不崩、一用就崩"——启动路径不加载这些模块，真正干活才加载，崩溃点和启动看起来毫无关系。
+
+先试过、**确认无效**的偏方（别再花时间）：
+
+- `apk add gcompat` → koffi 仍然 SIGSEGV（兼容层覆盖不到 FFI 的 `dlopen`）
+- 把 koffi 3.1.1 的 native 塞给 koffi 2.16.2 → `Mismatched native Koffi modules`
+- 换 musl 分支的包 → 上游没有对应构建
+
+### 13.2 造一套 glibc 运行时
+
+思路：**不动系统**，在 `/opt` 下放一套 Debian 的 glibc + 官方 glibc 版 Node，让这一个服务用它跑。
+
+```bash
+# 1) 三件套（Debian stable arm64，用清华镜像，共约 27MB 解包后）
+cd /opt/glibc-dl
+wget https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/g/glibc/libc6_2.41-12+deb13u5_arm64.deb
+wget https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/g/gcc-14/libstdc++6_14.2.0-19_arm64.deb
+wget https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_arm64.deb
+mkdir -p /opt/glibc/root
+for f in *.deb; do dpkg-deb -x "$f" /opt/glibc/root; done
+
+# 2) 官方 Node（glibc 版，绝对不要用 Alpine 的 node）
+wget https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.xz
+tar -xJf node-v24.22.3-linux-arm64.tar.xz -C /opt
+mv /opt/node-v24.22.3-linux-arm64 /opt/node-glibc
+
+# 3) 只改解释器（关键）
+apk add patchelf
+cp /opt/node-glibc/bin/node /opt/node-glibc/bin/node.orig
+patchelf --set-interpreter \
+  /opt/glibc/root/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 \
+  /opt/node-glibc/bin/node
+
+# 4) 验证
+export LD_LIBRARY_PATH=/opt/glibc/root/usr/lib/aarch64-linux-gnu:/opt/glibc/root/lib/aarch64-linux-gnu:/opt/node-glibc/lib
+/opt/node-glibc/bin/node -v          # v24.22.3
+/bin/sh -c 'echo musl ok'            # 确认系统命令在同环境下不受影响
+```
+
+**坑（最容易踩）**：`patchelf --set-rpath` 会让这个 120MB 的 node 二进制**直接 Segmentation fault**，两轮复现。只能用「**改解释器 + `LD_LIBRARY_PATH`**」这一条路。
+
+### 13.3 用 drop-in 把服务切过去
+
+`configs/workbuddy-10-glibc.conf`：
+
+```ini
+[Service]
+Environment=WB_NODE_BIN=/opt/node-glibc/bin/node
+Environment=LD_LIBRARY_PATH=/opt/glibc/root/usr/lib/aarch64-linux-gnu:/opt/glibc/root/lib/aarch64-linux-gnu:/opt/node-glibc/lib
+```
+
+主单元里 `ExecStart=/opt/node-glibc/bin/node /root/workbuddy/adapter/server.mjs`。注意 `WB_NODE_BIN` 也要指过去——应用是用它拉起子进程（codebuddy CLI）的，只改 `ExecStart` 会变成"父进程 glibc、子进程 musl"，照样崩。
+
+再顺手管住 core dump，3.5G 内存的机器存不下 1G 的 core：
+
+```ini
+# /etc/systemd/coredump.conf.d/10-limit.conf
+[Coredump]
+Storage=none
+ProcessSizeMax=0
+```
+
+验收四条：`node -v` 是 glibc 版、`ripgrep.node` 能 `require`、`node-pty` 能真起一个 pty 拿到输出、`koffi` 版本正常；外加 SEGV 计数为 0。
+
+### 13.4 第二个坑：新建空间"删除失败"，列表里还"看不到"
+
+现象有三种，其实是**两个根因**：
+
+| 现象 | 真实原因 |
+|---|---|
+| 新建空间后列表里没有/只有时间戳目录 | 显示名从来没被写入过（见下） |
+| 新建同名空间弹**"删除失败，请重试"** | 名字被上一次失败留下的**空壳目录**占住，daemon 返回 `CONFLICT`，前端把这条错误错译成"删除失败" |
+| 会话报 `UNKNOWN_STOP_REASON` / "知识库未连接" | 插件侧云端不通，与空间无关 |
+
+**根因一：CONFLICT 被翻译成"删除失败"。** 看中间件日志能一眼定性：
+
+```
+hostInvoke wb:workspaces:generate  args=[{"name":"SAP"}]
+host ERROR wb:invoke {"code":4002,"message":"Workspace already exists","bizCode":"CONFLICT"}
+```
+
+紧接着前端上报一条 `actionName:"删除失败，请重试"`——**提示是假的**，实际是重名。判据：磁盘上 `workbuddy/<名字>` 是个空目录，且 `workspaces` 表里有这个 path。
+
+**根因二：显示名根本没人写。** 中间件里 `workspaces:list` 是这么返回的：
+
+```js
+out.push({ path: t, label: "" });   // label 写死为空
+```
+
+真正的名字存在独立文件 `<配置目录>/workspace-display-names.json`，而**全系统只有前端"重命名工作空间"对话框**会写它。正常新建流程从不写 → 列表永远无名。
+
+### 13.5 三种修法（按根治程度递增）
+
+**A. 清残留**（修"删除失败"）
+
+```bash
+wb-ws clean
+```
+
+它把空壳目录移到 `.stale-workspaces/` 并从 `workspaces` 表删除对应记录，名字立刻可用。
+
+**B. 补显示名**（修"看不到名字"）。调中间件自己的方法，参数 `{workspaceId, displayName, path}`，且**必须用 `wb:invoke` 包一层**：
+
+```json
+{"kind":"hostInvoke","id":"t1","channel":"wb:invoke",
+ "args":["wb:workspaces:setDisplayName",{},
+         {"workspaceId":"/root/workbuddy-data/workbuddy/SAP",
+          "displayName":"SAP",
+          "path":"/root/workbuddy-data/workbuddy/SAP"}]}
+```
+
+直接调 `wb:workspaces:setDisplayName` 通道会报 `Cannot read properties of undefined (reading 'workspaceId')`——`wb:` 前缀的方法都只能经 `wb:invoke` 转发。
+
+**C. 根治：在 adapter 里挂钩子**（补丁：`configs/workbuddy-adapter-autolabel.patch`）。在 `wb:workspaces:generate` 的回包处，成功后自动写一次显示名；时间戳目录自动转成"会话 MM-DD HH:mm"：
+
+```js
+function deriveWorkspaceLabel(p) {
+  const base = String(p || '').split('/').filter(Boolean).pop() || '';
+  const m = base.match(/^(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})$/);
+  if (m) return `会话 ${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+  return base;
+}
+```
+
+**坑（我自己踩的）**：钩子里判断通道名**不能用 `pending.channel`**——`wb:` 前缀的调用会被统一转发成 `wb:invoke`，`pending.channel` 永远是 `wb:invoke`，钩子会静默不触发。要在 `invoke()` 里另存一个 `chan = args[0]`，再用它判断。另外钩子代码必须放在类外面（我第一次插进类体，直接语法错误把服务搞成重启循环）。
+
+验证：新建一个临时空间，日志里应出现 `auto display name: xxx <- /path`。
+
+### 13.6 附带的命令行工具：`wb-ws`
+
+`configs/wb-ws`（shell 包装，负责 `LD_LIBRARY_PATH`）+ `configs/wb-ws.js`（逻辑），装到 `/usr/local/bin/wb-ws` 与 `/usr/local/lib/wb-ws.js`：
+
+```bash
+wb-ws list                      # 列空间（已合并显示名）
+wb-ws new SAP                   # 后台直接建空间（绕开 UI）
+wb-ws label SAP "SAP 主数据"      # 改显示名
+wb-ws relabel                   # 给所有无名空间批量补名
+wb-ws clean                     # 清空壳目录 + 对应数据库记录
+```
+
+原理就是直连 `ws://127.0.0.1:28471/_wb/ws?mode=host&token=<WB_TOKEN>` 发 `hostInvoke` 帧。**注意：服务端不会先发 open 帧**，`on('open')` 之后延时约 500ms 直接发消息即可；如果先等一个 `"open"` 消息再发，会一直等到超时。
+
+### 13.7 自检
+
+```bash
+systemctl is-active workbuddy        # active
+wb-ws list                           # 每个条目都有名字
+tail -5 /root/workbuddy-data/logs/adapter.log
+```
+
+---
+
+## 14. 附录：配置文件
+
 
 `configs/` 目录收录了本机实际生效的配置，可直接对照修改：
 
@@ -588,7 +810,11 @@ configs/
 ├── journald-10-size.conf             # 日志限容
 ├── homepage-status + timers          # 状态采集
 ├── nginx-default.conf                # 站点 + Basic Auth + API 反代
-└── 53_websvc.nft                     # 防火墙放行
+├── 53_websvc.nft                     # 防火墙放行
+├── workbuddy-10-glibc.conf           # systemd drop-in：切到 glibc node
+├── wb-ws                             # 空间管理工具（shell 包装）
+├── wb-ws.js                          # 空间管理工具（实现）
+└── workbuddy-adapter-autolabel.patch # 新建空间自动补显示名的补丁
 ```
 
 `tools/dev.py` 是一个 SSH + doas 的远程执行小工具，批量改配置时很省事：
@@ -600,7 +826,7 @@ python tools/dev.py root "systemctl status tinydm"
 
 ---
 
-## 14. 参考
+## 15. 参考
 
 - lk2nd：<https://github.com/msm8916-mainline/lk2nd>
 - postmarketOS 设备页：<https://wiki.postmarketos.org/wiki/Xiaomi_Mi_5X_(xiaomi-tiffany)>

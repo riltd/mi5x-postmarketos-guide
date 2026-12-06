@@ -1,0 +1,5 @@
+#!/bin/sh
+# /usr/local/bin/wb-ws —— WorkBuddy 工作空间管理（list / new / label / relabel / clean）
+# 逻辑在 /usr/local/lib/wb-ws.js，这里只负责把 glibc 运行时环境铺好。
+export LD_LIBRARY_PATH=/opt/glibc/root/usr/lib/aarch64-linux-gnu:/opt/glibc/root/lib/aarch64-linux-gnu:/opt/node-glibc/lib
+exec /opt/node-glibc/bin/node /usr/local/lib/wb-ws.js "$@"
